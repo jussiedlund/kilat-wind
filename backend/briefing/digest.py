@@ -339,9 +339,12 @@ def regional_stations(raw, ctx):
         age = now - t(slot['slot'].replace('+08:00', '+08:00'))
         if timedelta(hours=20) <= age <= timedelta(hours=30):
             for s in slot['stations']:
-                past.setdefault(s['id'], s['pm25_24hUgM3'])
+                if s.get('pm25_24hUgM3') is not None:
+                    past.setdefault(s['id'], s['pm25_24hUgM3'])
     rows = []
     for s in data['stations']:
+        if s.get('pm25_24hUgM3') is None:
+            continue  # withheld as missing (zero or stuck): no reading to brief on
         pos = (s['latitude'], s['longitude'])
         rows.append({'name': s['name'], 'country': s['country'], 'km': s['distanceKm'], 'dir': compass(bearing(SG, pos)),
                      'pm25': s['pm25_24hUgM3'], 'at': s['observedAt'], 'was': past.get(s['id']),
