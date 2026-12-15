@@ -64,13 +64,33 @@ test('delayed publication cannot regress current row or daily history; retention
 test('collection failure emits no refreshed publication; successful zero-hotspot source is retained', async () => {
   await assert.rejects(collectRegional(async () => new Response('unavailable', { status: 503 })), /regional HTTP 503/);
   let clockCalls = 0;
-  const page = '<a href="https://www.haze.gov.sg/docs/default-source/haze_hotspots/Haze_Hotspots_20261005_163000.kml"></a>' +
-    '<a href="https://www.haze.gov.sg/docs/default-source/hazeboundaries/HazeBoundaries_20261005_170000.kml"></a>';
-  const fetcher = async url => new Response(url === 'https://www.haze.gov.sg' ? page : url.includes('haze_hotspots') ? '<kml></kml>' :
-    '<Placemark><name>Moderate</name><Polygon><coordinates>100,1 101,1 100,1</coordinates></Polygon></Placemark>');
+  const page = [
+    'https://asmc.asean.org/files/warnadv/haze/hotspots/Haze_Hotspots_20261005_163000.kml',
+    'https://asmc.asean.org/files/warnadv/haze/boundaries/HazeBoundaries_20261005_170000.kml',
+  ].map(url => url.split('/').join(String.fromCharCode(92) + '/')).join('" "');
+  const fetcher = async url => new Response(url === 'https://asmc.asean.org/home/' ? page : url.includes('/hotspots/') ? '<kml></kml>' :
+    '<kml><Placemark><name>Moderate</name><Polygon><coordinates>100,1 101,1 100,1</coordinates></Polygon></Placemark></kml>');
   const result = await collectRegional(fetcher, () => { clockCalls++; return captureTime; });
   assert.equal(clockCalls, 1);
   assert.equal(result.regional.hotspots.points.length, 0);
   assert.equal(result.regional.haze.polygons.length, 1);
   assert.equal(result.regional.hotspots.at, '2026-10-05T08:30:00.000Z');
+});
+
+test('broken primary data falls back to a complete official MSS capture, not a mixed pair', async () => {
+  const root = 'https://www.weather.gov.sg/files/warnadv/haze/';
+  const hot = root + 'hotspots/Haze_Hotspots_20261215_162300.kml';
+  const haze = root + 'boundaries/HazeBoundaries_20261215_165454.kml';
+  const assets = new Map([
+    ['https://asmc.asean.org/home/', [hot, haze].join(' ')], // wrong host for ASMC
+    ['https://www.weather.gov.sg/warning-haze-information/', [hot, haze, hot.replace('20261215', '20261214')].join(' ')],
+    [hot, '<kml><Point><coordinates>100,1</coordinates></Point></kml>'],
+    [haze, '<kml><Document></Document></kml>'],
+  ]);
+  const result = await collectRegional(async url => new Response(assets.get(url) ?? 'missing', {status: assets.has(url) ? 200 : 404}));
+  assert.equal(result.regional.source, 'www.weather.gov.sg');
+  assert.deepEqual(result.regional.hotspots.points, [[100, 1]]);
+  assert.deepEqual(result.regional.haze.polygons, []);
+  assets.set(haze, '<html>temporary upstream issue</html>');
+  await assert.rejects(collectRegional(async url => new Response(assets.get(url) ?? '', {status: assets.has(url) ? 200 : 404})), /invalid regional KML document/);
 });
