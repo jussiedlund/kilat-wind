@@ -1,19 +1,29 @@
 import { recordRegionalHistory } from './regional-history.ts';
-const BASE = 'https://www.haze.gov.sg';
+const REGIONAL_SOURCES = [
+  { host: 'asmc.asean.org', page: 'https://asmc.asean.org/home/' },
+  { host: 'www.weather.gov.sg', page: 'https://www.weather.gov.sg/warning-haze-information/' },
+] as const;
 const MAX_KML = 1_500_000;
 export const REGIONAL_GATE_MS = 3 * 3600_000;
 const RETRY_MS = 10 * 60_000;
 let lastAttempt = 0; // isolate-local backoff so a failing source is not hit every minute
 
 export type Ring = [number, number][];
-export type RegionalBody = { source: 'haze.gov.sg'; hotspots: { at: string; points: [number, number][] }; haze: { at: string; polygons: { name: string; rings: Ring[] }[] } };
+export type RegionalBody = { source: 'asmc.asean.org' | 'www.weather.gov.sg'; hotspots: { at: string; points: [number, number][] }; haze: { at: string; polygons: { name: string; rings: Ring[] }[] } };
 
-export function findUrls(page: string): { hotspots: string; haze: string } | null {
-  const find = (folder: string) => {
-    const all = page.match(new RegExp(`https://www\\.haze\\.gov\\.sg/docs/default-source/${folder}/[^"'?\\s<>]+\\.kml`, 'g'));
-    return all ? [...all].sort().at(-1)! : null; // names embed YYYYMMDD_HHMMSS, so the largest is the newest
+export function findUrls(page: string, host = REGIONAL_SOURCES[0].host as string): { hotspots: string; haze: string } | null {
+  // ASMC emits JSON-escaped URLs in inline JavaScript. MSS includes archived
+  // links too, so choose the latest timestamp in each of the two map layers.
+  const html = page.replace(/\\\//g, '/');
+  const origin = 'https://' + host + '/files/warnadv/haze/';
+  const find = (folder: string, name: string) => {
+    const pattern = new RegExp(name + '_\\d{8}_\\d{6}\\.kml$', 'i');
+    const prefix = origin + folder + '/';
+    const links = html.match(/https:\/\/[^"'?<>\s\\]+\.kml\b/gi) ?? [];
+    return links.filter(url => url.startsWith(prefix) && pattern.test(url.slice(prefix.length))
+      && !url.slice(prefix.length).includes('/')).sort().at(-1) ?? null;
   };
-  const hotspots = find('haze_hotspots'), haze = find('hazeboundaries');
+  const hotspots = find('hotspots', '^Haze_Hotspots'), haze = find('boundaries', '^HazeBoundaries');
   return hotspots && haze ? { hotspots, haze } : null;
 }
 export function stampOf(url: string): string {
@@ -77,13 +87,26 @@ async function text(url: string, fetcher: typeof fetch, max: number): Promise<st
   return new TextDecoder().decode(data);
 }
 export async function fetchRegional(fetcher: typeof fetch = fetch): Promise<RegionalBody> {
-  const urls = findUrls(await text(BASE, fetcher, 3_000_000));
-  if (!urls) throw new Error('kml links not found');
-  const [hs, hz] = await Promise.all([text(urls.hotspots, fetcher, MAX_KML), text(urls.haze, fetcher, MAX_KML)]);
-  const points = parseHotspots(hs), polygons = parseHaze(hz);
-  if (!points.length && !polygons.length) throw new Error('regional parse yielded nothing');
-  return { source: 'haze.gov.sg', hotspots: { at: stampOf(urls.hotspots), points }, haze: { at: stampOf(urls.haze), polygons } };
+  const errors: string[] = [];
+  for (const source of REGIONAL_SOURCES) {
+    try {
+      const urls = findUrls(await text(source.page, fetcher, 3_000_000), source.host);
+      if (!urls) throw new Error('kml links not found');
+      const [hs, hz] = await Promise.all([text(urls.hotspots, fetcher, MAX_KML), text(urls.haze, fetcher, MAX_KML)]);
+      if (![hs, hz].every(body => /^(?:\uFEFF)?\s*(?:<\?xml[^?]*\?>\s*)?<kml[\s>][\s\S]*<\/kml>\s*$/i.test(body))) {
+        throw new Error('invalid regional KML document');
+      }
+      const points = parseHotspots(hs), polygons = parseHaze(hz);
+      if ((!points.length && /<Point\b/i.test(hs)) || (!polygons.length && /<Polygon\b/i.test(hz))
+        || (!points.length && !polygons.length)) throw new Error('regional parse yielded nothing');
+      return { source: source.host, hotspots: { at: stampOf(urls.hotspots), points }, haze: { at: stampOf(urls.haze), polygons } };
+    } catch (error) {
+      errors.push(source.host + ': ' + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+  throw new Error(errors.join('; '));
 }
+
 async function digest(body: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
   return `"${[...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('')}"`;
